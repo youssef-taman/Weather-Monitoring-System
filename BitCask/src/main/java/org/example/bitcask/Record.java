@@ -1,61 +1,45 @@
 package org.example.bitcask;
 
-import lombok.Getter;
-import lombok.Setter;
+import java.util.Objects;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
+final class Record {
 
-@Getter
-@Setter
-public class Record {
+    static final int FLAG_NONE = 0;
+    static final int FLAG_TOMBSTONE = 1;
+    private static final int MAX_FLAGS = 0xFF;
 
-    public static final int HEADER_SIZE =
-            Long.BYTES +      // timestamp
-                    Integer.BYTES +   // key size
-                    Integer.BYTES;    // value size
+    private final String key;
+    private final String value;
+    private final long sequence;
+    private final int flags;
 
-    private final byte[] key;
-    private final byte[] value;
-    private long valueOffset;
-    private final long timestamp;
-
-    Record(byte[] key, byte[] value, long timestamp) {
-        this.key = key;
-        this.value = value;
-        this.timestamp = timestamp;
-    }
-
-    Record(byte[] key, byte[] value, long timestamp, long valueOffset) {
-        this.key = key;
-        this.value = value;
-        this.timestamp = timestamp;
-        this.valueOffset = valueOffset;
-    }
-
-    public byte[] serialize() {
-        int valueSize = value == null ? 0 : value.length;
-
-        ByteBuffer buffer = ByteBuffer.allocate(
-                HEADER_SIZE + key.length + valueSize
-        );
-
-        buffer.putLong(timestamp);
-        buffer.putInt(key.length);
-        buffer.putInt(valueSize);
-        buffer.put(key);
-        if (value != null) {
-            buffer.put(value);
+    Record(String key, String value, long sequence, int flags) {
+        this.key = Objects.requireNonNull(key, "key");
+        this.value = Objects.requireNonNull(value, "value");
+        if (flags < 0 || flags > MAX_FLAGS) {
+            throw new IllegalArgumentException("flags must fit in one byte");
         }
-
-        return buffer.array();
+        this.sequence = sequence;
+        this.flags = flags;
     }
 
-    public static Record create(String key, String value) {
-        return new Record(
-                key.getBytes(StandardCharsets.UTF_8),
-                value.getBytes(StandardCharsets.UTF_8),
-                System.currentTimeMillis()
-        );
+    String key() {
+        return key;
+    }
+
+    String value() {
+        return value;
+    }
+
+    long sequence() {
+        return sequence;
+    }
+
+    int flags() {
+        return flags;
+    }
+
+    boolean tombstone() {
+        return (flags & FLAG_TOMBSTONE) != 0;
     }
 }
