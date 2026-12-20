@@ -6,7 +6,7 @@ import java.util.Map;
 
 final class KeyDirectory {
 
-    record Entry(long segmentId, long valueOffset, int valueSize, long sequence, boolean tombstone) {
+    record Entry(long segmentId, long recordOffset, int recordLength, long sequence, boolean tombstone) {
     }
 
     private final Map<String, Entry> entries = new HashMap<>();

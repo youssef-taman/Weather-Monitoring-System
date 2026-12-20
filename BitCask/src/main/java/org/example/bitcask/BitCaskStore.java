@@ -3,7 +3,6 @@ package org.example.bitcask;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -31,6 +30,7 @@ final class BitCaskStore implements BitCask {
     private final Map<Long, SegmentFile> segments = new TreeMap<>();
     private SegmentFile activeSegment;
     private long nextSequence;
+    private long nextSegmentId;
     private boolean closed;
 
     private BitCaskStore(Path directory, BitCaskOptions options) {
@@ -45,8 +45,17 @@ final class BitCaskStore implements BitCask {
             throw new UnsupportedOperationException("read-only stores are not supported yet");
         }
         BitCaskStore store = new BitCaskStore(directory, options);
-        store.recover();
-        return store;
+        try {
+            store.recover();
+            return store;
+        } catch (IOException | RuntimeException e) {
+            try {
+                store.close();
+            } catch (IOException closeFailure) {
+                e.addSuppressed(closeFailure);
+            }
+            throw e;
+        }
     }
 
     private void recover() throws IOException {
@@ -62,8 +71,10 @@ final class BitCaskStore implements BitCask {
         if (ids.isEmpty()) {
             SegmentFile initial = SegmentFile.create(directory, INITIAL_SEGMENT_ID);
             segments.put(INITIAL_SEGMENT_ID, initial);
+            SegmentFile.forceDirectory(directory);
             activeSegment = initial;
             nextSequence = INITIAL_SEQUENCE;
+            nextSegmentId = INITIAL_SEGMENT_ID + 1L;
             return;
         }
 
@@ -71,12 +82,15 @@ final class BitCaskStore implements BitCask {
         long maxSequence = NO_SEQUENCE;
         for (long id : ids) {
             boolean isActive = id == activeId;
-            SegmentFile segment = SegmentFile.open(directory, id, isActive);
+            SegmentFile segment = isActive
+                    ? SegmentFile.openActive(directory, id)
+                    : SegmentFile.openSealed(directory, id);
             segments.put(id, segment);
             maxSequence = Math.max(maxSequence, scanSegment(segment, isActive));
         }
         activeSegment = segments.get(activeId);
         nextSequence = maxSequence + 1L;
+        nextSegmentId = activeId + 1L;
     }
 
     private List<Long> listSegmentIds() throws IOException {
@@ -110,51 +124,46 @@ final class BitCaskStore implements BitCask {
         long offset = SegmentHeader.HEADER_BYTES;
         long maxSequence = NO_SEQUENCE;
         while (offset < size) {
-            if (size - offset < RecordCodec.RECORD_HEADER_BYTES) {
-                handleInvalidTail(segment, active, offset, "incomplete record header");
-                break;
+            long remaining = size - offset;
+            if (remaining < RecordCodec.RECORD_HEADER_BYTES) {
+                return endOfValidData(segment, active, offset, maxSequence);
             }
             byte[] header = segment.readBytes(offset, RecordCodec.RECORD_HEADER_BYTES);
             ByteBuffer headerBuffer = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN);
             int keySize = headerBuffer.getInt(RecordCodec.KEY_SIZE_OFFSET);
             int valueSize = headerBuffer.getInt(RecordCodec.VALUE_SIZE_OFFSET);
             if (keySize < 0 || valueSize < 0) {
-                handleInvalidTail(segment, active, offset, "negative record field size");
-                break;
+                return endOfValidData(segment, active, offset, maxSequence);
             }
             long recordLength = (long) RecordCodec.RECORD_HEADER_BYTES + keySize + valueSize;
-            if (recordLength > Integer.MAX_VALUE || recordLength > size - offset) {
-                handleInvalidTail(segment, active, offset, "incomplete record");
-                break;
+            if (recordLength > Integer.MAX_VALUE || recordLength > remaining) {
+                return endOfValidData(segment, active, offset, maxSequence);
             }
+            byte[] encoded = segment.readBytes(offset, (int) recordLength);
+            Record record;
             try {
-                byte[] encoded = segment.readBytes(offset, (int) recordLength);
-                Record record = RecordCodec.decode(encoded);
-                applyRecoveredRecord(segment.id(), offset, keySize, valueSize, record);
-                maxSequence = Math.max(maxSequence, record.sequence());
-                offset += recordLength;
-            } catch (IOException e) {
-                handleInvalidTail(segment, active, offset, e.getMessage());
-                break;
+                record = RecordCodec.decode(encoded);
+            } catch (RecordDecodeException e) {
+                return endOfValidData(segment, active, offset, maxSequence);
             }
+            applyRecoveredRecord(segment.id(), offset, (int) recordLength, record);
+            maxSequence = Math.max(maxSequence, record.sequence());
+            offset += recordLength;
         }
         return maxSequence;
     }
 
-    private static void handleInvalidTail(SegmentFile segment, boolean active, long offset, String reason)
+    private static long endOfValidData(SegmentFile segment, boolean active, long offset, long maxSequence)
             throws IOException {
-        if (!active) {
-            throw new IOException("invalid record in sealed segment " + segment.path().getFileName()
-                    + " at offset " + offset + ": " + reason);
+        if (active) {
+            segment.truncate(offset);
         }
-        segment.truncate(offset);
+        return maxSequence;
     }
 
-    private void applyRecoveredRecord(long segmentId, long recordOffset, int keySize,
-                                      int valueSize, Record record) {
-        long valueOffset = recordOffset + RecordCodec.RECORD_HEADER_BYTES + keySize;
+    private void applyRecoveredRecord(long segmentId, long recordOffset, int recordLength, Record record) {
         KeyDirectory.Entry candidate = new KeyDirectory.Entry(
-                segmentId, valueOffset, valueSize, record.sequence(), record.tombstone());
+                segmentId, recordOffset, recordLength, record.sequence(), record.tombstone());
         KeyDirectory.Entry existing = keyDirectory.get(record.key());
         boolean candidateIsNewest = existing == null
                 || candidate.sequence() > existing.sequence()
@@ -175,9 +184,7 @@ final class BitCaskStore implements BitCask {
         if (entry == null || entry.tombstone()) {
             return Optional.empty();
         }
-        SegmentFile segment = segmentFor(entry);
-        byte[] valueBytes = segment.readBytes(entry.valueOffset(), entry.valueSize());
-        return Optional.of(new String(valueBytes, StandardCharsets.UTF_8));
+        return Optional.of(readValue(entry));
     }
 
     @Override
@@ -197,11 +204,8 @@ final class BitCaskStore implements BitCask {
             rotate();
         }
         long recordOffset = activeSegment.append(encoded);
-        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
-        byte[] valueBytes = value.getBytes(StandardCharsets.UTF_8);
-        long valueOffset = recordOffset + RecordCodec.RECORD_HEADER_BYTES + keyBytes.length;
         keyDirectory.put(key, new KeyDirectory.Entry(
-                activeSegment.id(), valueOffset, valueBytes.length, record.sequence(), false));
+                activeSegment.id(), recordOffset, encoded.length, record.sequence(), false));
         nextSequence++;
         if (options.syncOnPut()) {
             activeSegment.force();
@@ -209,8 +213,25 @@ final class BitCaskStore implements BitCask {
     }
 
     private void rotate() throws IOException {
-        long nextId = activeSegment.id() + 1L;
+        activeSegment.force();
+        long nextId = nextSegmentId;
         SegmentFile next = SegmentFile.create(directory, nextId);
+        nextSegmentId++;
+        try {
+            SegmentFile.forceDirectory(directory);
+        } catch (IOException e) {
+            try {
+                next.close();
+            } catch (IOException closeFailure) {
+                e.addSuppressed(closeFailure);
+            }
+            try {
+                Files.deleteIfExists(next.path());
+            } catch (IOException deleteFailure) {
+                e.addSuppressed(deleteFailure);
+            }
+            throw e;
+        }
         segments.put(nextId, next);
         activeSegment = next;
     }
@@ -247,12 +268,19 @@ final class BitCaskStore implements BitCask {
             if (valueEntry.tombstone()) {
                 continue;
             }
-            SegmentFile segment = segmentFor(valueEntry);
-            byte[] valueBytes = segment.readBytes(valueEntry.valueOffset(), valueEntry.valueSize());
-            String value = new String(valueBytes, StandardCharsets.UTF_8);
-            result = fun.apply(entry.getKey(), value, result);
+            result = fun.apply(entry.getKey(), readValue(valueEntry), result);
         }
         return result;
+    }
+
+    private String readValue(KeyDirectory.Entry entry) throws IOException {
+        SegmentFile segment = segmentFor(entry);
+        byte[] encoded = segment.readBytes(entry.recordOffset(), entry.recordLength());
+        try {
+            return RecordCodec.decode(encoded).value();
+        } catch (RecordDecodeException e) {
+            throw new CorruptRecordException(entry.segmentId(), entry.recordOffset(), e.getMessage(), e);
+        }
     }
 
     private SegmentFile segmentFor(KeyDirectory.Entry entry) throws IOException {
