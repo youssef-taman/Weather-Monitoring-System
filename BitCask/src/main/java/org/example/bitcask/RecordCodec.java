@@ -1,6 +1,5 @@
 package org.example.bitcask;
 
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -43,9 +42,9 @@ final class RecordCodec {
         return encoded;
     }
 
-    static Record decode(byte[] encoded) throws IOException {
+    static Record decode(byte[] encoded) throws RecordDecodeException {
         if (encoded == null || encoded.length < RECORD_HEADER_BYTES) {
-            throw new IOException("incomplete record header");
+            throw new RecordDecodeException("incomplete record header");
         }
         ByteBuffer buffer = ByteBuffer.wrap(encoded).order(ByteOrder.BIG_ENDIAN);
         int storedChecksum = buffer.getInt(CHECKSUM_OFFSET);
@@ -54,13 +53,13 @@ final class RecordCodec {
         int valueSize = buffer.getInt(VALUE_SIZE_OFFSET);
         int flags = Byte.toUnsignedInt(buffer.get(FLAGS_OFFSET));
         if (keySize < 0 || valueSize < 0) {
-            throw new IOException("negative record field size");
+            throw new RecordDecodeException("negative record field size");
         }
         if (recordLength(keySize, valueSize) != encoded.length) {
-            throw new IOException("record length mismatch");
+            throw new RecordDecodeException("record length mismatch");
         }
         if (checksum(encoded) != storedChecksum) {
-            throw new IOException("record checksum mismatch");
+            throw new RecordDecodeException("record checksum mismatch");
         }
         String key = new String(encoded, KEY_OFFSET, keySize, StandardCharsets.UTF_8);
         String value = new String(encoded, KEY_OFFSET + keySize, valueSize, StandardCharsets.UTF_8);

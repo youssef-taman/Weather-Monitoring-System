@@ -4,9 +4,9 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.EnumSet;
 import java.util.Set;
 
 final class SegmentFile implements Closeable {
@@ -31,39 +31,67 @@ final class SegmentFile implements Closeable {
         FileChannel channel = FileChannel.open(path,
                 StandardOpenOption.CREATE_NEW, StandardOpenOption.READ, StandardOpenOption.WRITE);
         try {
-            writeFully(channel, ByteBuffer.wrap(SegmentHeader.encode()), HEADER_POSITION);
+            writeHeader(channel);
             return new SegmentFile(id, path, channel, true);
         } catch (IOException | RuntimeException e) {
+            closeAfterFailure(channel, e);
             try {
-                channel.close();
-            } catch (IOException closeFailure) {
-                e.addSuppressed(closeFailure);
+                Files.deleteIfExists(path);
+            } catch (IOException deleteFailure) {
+                e.addSuppressed(deleteFailure);
             }
             throw e;
         }
     }
 
-    static SegmentFile open(Path directory, long id, boolean writable) throws IOException {
+    static SegmentFile openSealed(Path directory, long id) throws IOException {
+        return open(directory, id, Set.of(StandardOpenOption.READ), SegmentFile::validateHeader);
+    }
+
+    static SegmentFile openActive(Path directory, long id) throws IOException {
+        return open(directory, id,
+                Set.of(StandardOpenOption.READ, StandardOpenOption.WRITE),
+                SegmentFile::prepareActiveHeader);
+    }
+
+    private static SegmentFile open(Path directory, long id, Set<StandardOpenOption> options,
+                                    HeaderPreparer headerPreparer) throws IOException {
         Path path = dataPath(directory, id);
-        Set<StandardOpenOption> options = writable
-                ? EnumSet.of(StandardOpenOption.READ, StandardOpenOption.WRITE)
-                : EnumSet.of(StandardOpenOption.READ);
         FileChannel channel = FileChannel.open(path, options);
         try {
-            if (channel.size() < SegmentHeader.HEADER_BYTES) {
-                throw new IOException("segment header is incomplete: " + path.getFileName());
-            }
-            byte[] header = new byte[SegmentHeader.HEADER_BYTES];
-            readFully(channel, ByteBuffer.wrap(header), HEADER_POSITION);
-            SegmentHeader.validate(header);
-            return new SegmentFile(id, path, channel, writable);
+            headerPreparer.prepare(channel, path);
+            return new SegmentFile(id, path, channel, options.contains(StandardOpenOption.WRITE));
         } catch (IOException | RuntimeException e) {
-            try {
-                channel.close();
-            } catch (IOException closeFailure) {
-                e.addSuppressed(closeFailure);
-            }
+            closeAfterFailure(channel, e);
             throw e;
+        }
+    }
+
+    private static void prepareActiveHeader(FileChannel channel, Path path) throws IOException {
+        if (channel.size() < SegmentHeader.HEADER_BYTES) {
+            writeHeader(channel);
+        } else {
+            validateHeader(channel, path);
+        }
+    }
+
+    private static void writeHeader(FileChannel channel) throws IOException {
+        channel.truncate(0L);
+        writeFully(channel, ByteBuffer.wrap(SegmentHeader.encode()), HEADER_POSITION);
+        channel.force(true);
+    }
+
+    private static void closeAfterFailure(FileChannel channel, Throwable failure) {
+        try {
+            channel.close();
+        } catch (IOException closeFailure) {
+            failure.addSuppressed(closeFailure);
+        }
+    }
+
+    static void forceDirectory(Path directory) throws IOException {
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+            channel.force(true);
         }
     }
 
@@ -120,6 +148,15 @@ final class SegmentFile implements Closeable {
         channel.close();
     }
 
+    private static void validateHeader(FileChannel channel, Path path) throws IOException {
+        if (channel.size() < SegmentHeader.HEADER_BYTES) {
+            throw new IOException("segment header is incomplete: " + path.getFileName());
+        }
+        byte[] header = new byte[SegmentHeader.HEADER_BYTES];
+        readFully(channel, ByteBuffer.wrap(header), HEADER_POSITION);
+        SegmentHeader.validate(header);
+    }
+
     private static void writeFully(FileChannel channel, ByteBuffer buffer, long position) throws IOException {
         long offset = position;
         while (buffer.hasRemaining()) {
@@ -143,5 +180,10 @@ final class SegmentFile implements Closeable {
             }
             offset += read;
         }
+    }
+
+    @FunctionalInterface
+    private interface HeaderPreparer {
+        void prepare(FileChannel channel, Path path) throws IOException;
     }
 }
