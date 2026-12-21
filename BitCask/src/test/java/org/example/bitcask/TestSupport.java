@@ -1,5 +1,6 @@
 package org.example.bitcask;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -7,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -78,5 +80,31 @@ final class TestSupport {
         byte[] bytes = Files.readAllBytes(file);
         bytes[Math.toIntExact(offset)] ^= 0x01;
         Files.write(file, bytes);
+    }
+
+    static List<Record> readRecords(Path dataFile) throws IOException {
+        byte[] bytes = Files.readAllBytes(dataFile);
+        SegmentHeader.validate(bytes);
+        List<Record> records = new ArrayList<>();
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        int position = SegmentHeader.HEADER_BYTES;
+        while (bytes.length - position >= RecordCodec.RECORD_HEADER_BYTES) {
+            int keySize = buffer.getInt(position + RecordCodec.KEY_SIZE_OFFSET);
+            int valueSize = buffer.getInt(position + RecordCodec.VALUE_SIZE_OFFSET);
+            int totalLength = RecordCodec.RECORD_HEADER_BYTES + keySize + valueSize;
+            byte[] encoded = Arrays.copyOfRange(bytes, position, position + totalLength);
+            records.add(RecordCodec.decode(encoded));
+            position += totalLength;
+        }
+        return records;
+    }
+
+    static void writeSegment(Path dataFile, List<Record> records) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(SegmentHeader.encode());
+        for (Record record : records) {
+            out.write(RecordCodec.encode(record));
+        }
+        Files.write(dataFile, out.toByteArray());
     }
 }
