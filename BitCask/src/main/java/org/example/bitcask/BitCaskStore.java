@@ -197,6 +197,15 @@ final class BitCaskStore implements BitCask {
             throw new IllegalArgumentException("value must not be null");
         }
         Record record = new Record(key, value, nextSequence, Record.FLAG_NONE);
+        KeyDirectory.Entry newRecord = appendRecord(record);
+        keyDirectory.put(key, newRecord);
+        nextSequence++;
+        if (options.syncOnPut()) {
+            activeSegment.force();
+        }
+    }
+
+    private KeyDirectory.Entry appendRecord(Record record) throws IOException {
         byte[] encoded = RecordCodec.encode(record);
         long currentSize = activeSegment.size();
         if (currentSize > SegmentHeader.HEADER_BYTES
@@ -204,12 +213,8 @@ final class BitCaskStore implements BitCask {
             rotate();
         }
         long recordOffset = activeSegment.append(encoded);
-        keyDirectory.put(key, new KeyDirectory.Entry(
-                activeSegment.id(), recordOffset, encoded.length, record.sequence(), false));
-        nextSequence++;
-        if (options.syncOnPut()) {
-            activeSegment.force();
-        }
+        return new KeyDirectory.Entry(
+                activeSegment.id(), recordOffset, encoded.length, record.sequence(), record.tombstone());
     }
 
     private void rotate() throws IOException {
@@ -238,10 +243,21 @@ final class BitCaskStore implements BitCask {
 
     @Override
     public void delete(String key) throws IOException {
+        requireOpen();
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");
         }
-        throw new UnsupportedOperationException("delete is not supported yet");
+        KeyDirectory.Entry existing = keyDirectory.get(key);
+        if (existing == null || existing.tombstone()) {
+            return;
+        }
+        Record record = new Record(key, "", nextSequence, Record.FLAG_TOMBSTONE);
+        KeyDirectory.Entry newEntry = appendRecord(record);
+        keyDirectory.put(key, newEntry);
+        nextSequence++;
+        if (options.syncOnPut()) {
+            activeSegment.force();
+        }
     }
 
     @Override
