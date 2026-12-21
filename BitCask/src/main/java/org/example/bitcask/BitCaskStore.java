@@ -197,7 +197,8 @@ final class BitCaskStore implements BitCask {
             throw new IllegalArgumentException("value must not be null");
         }
         Record record = new Record(key, value, nextSequence, Record.FLAG_NONE);
-        keyDirectory.put(key, appendRecord(record));
+        KeyDirectory.Entry newRecord = appendRecord(record);
+        keyDirectory.put(key, newRecord);
         nextSequence++;
         if (options.syncOnPut()) {
             activeSegment.force();
